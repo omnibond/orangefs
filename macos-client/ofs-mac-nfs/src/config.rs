@@ -9,7 +9,7 @@
 //!   client_key = /path/to/client-key.pem
 //!   issuer_host = client-host     # "C:<host>" alias in the server keystore
 //!   cred_ttl = 3600
-//!   io_threads = 8                # bounded blocking pool for libpvfs2 calls
+//!   io_threads = 1                # bounded blocking pool for libpvfs2 calls
 //!
 //!   [export fs1]
 //!   backend = local
@@ -52,6 +52,13 @@ pub struct Config {
     pub kek_ring: Option<PathBuf>,
     pub kek_file: Option<PathBuf>,
     pub io_threads: usize,
+    /// File holding the per-install handle key (created on first start).
+    pub handle_key: Option<PathBuf>,
+    /// Local uid allowed to use the loopback listener, besides root.
+    /// Default: the uid running the daemon.
+    pub allow_uid: u32,
+    /// Refuse loopback clients owned by other local users (default true).
+    pub caller_check: bool,
     pub exports: Vec<ExportCfg>,
 }
 
@@ -70,7 +77,10 @@ impl Default for Config {
             cred_refresh: true,
             kek_ring: None,
             kek_file: None,
-            io_threads: 8,
+            io_threads: 1,
+            handle_key: None,
+            allow_uid: unsafe { libc::getuid() },
+            caller_check: true,
             exports: Vec::new(),
         }
     }
@@ -142,7 +152,15 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "cred_refresh" => cfg.cred_refresh = parse_bool(&v)?,
             "kek_ring" => cfg.kek_ring = Some(PathBuf::from(v)),
             "kek_file" => cfg.kek_file = Some(PathBuf::from(v)),
+            "handle_key" => cfg.handle_key = Some(PathBuf::from(v)),
+            "allow_uid" => cfg.allow_uid = v.parse().map_err(|_| format!("line {}: invalid allow_uid", lineno + 1))?,
+            "caller_check" => cfg.caller_check = parse_bool(&v)?,
             "io_threads" => cfg.io_threads = v.parse().map_err(|_| format!("line {}: invalid io_threads", lineno + 1))?,
+            "security" => {
+                if !matches!(v.as_str(), "none" | "key" | "pki") {
+                    return Err(format!("line {}: security must be none, key, or pki", lineno + 1));
+                }
+            }
             // Read by ofs-mount.sh; the daemon itself does not mount.
             "mount_base" => {}
             _ => return Err(format!("line {}: unknown key '{k}'", lineno + 1)),
@@ -194,8 +212,8 @@ impl Config {
                 return Err(format!("duplicate export name '{}'", e.name));
             }
         }
-        if self.io_threads == 0 {
-            return Err("io_threads must be >= 1".into());
+        if self.io_threads != 1 {
+            return Err("io_threads must be 1; concurrent libpvfs2 calls are unsafe on Darwin".into());
         }
         Ok(())
     }

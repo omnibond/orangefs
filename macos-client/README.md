@@ -74,8 +74,106 @@ in a `.dmg`. Signing and notarization run only when the matching secrets or
 4. Uninstall with `/usr/local/orangefs/bin/ofs-uninstall.sh` or the
    uninstaller on the disk image.
 
+## Encryption boundaries
+
+A rename is a normal rename only when the source and destination
+directories have the same effective policy: both have no policy, or both
+name the same KEK id. Any other move, including a move between different
+KEK ids and a move of a whole directory, is refused with `EXDEV`
+(`NFS3ERR_XDEV`). `mv` and `FileManager` fall back to copy-then-delete after `EXDEV`.
+The copy is written under the destination directory policy. A caller
+that issues `rename(2)` itself and does not fall back sees `EXDEV`.
+On this VM the Finder control move timed out, so Finder fallback is
+not claimed. `FileManager` fallback was verified.
+
+Writes, appends and truncates of an `OFSENC1` object stage a new
+ciphertext under a fresh DEK and replace the header. The name, mode,
+and other attributes stay on the original object. The header is never
+removed. A missing key or a transient error leaves the previous
+authenticated version in place. Encrypted files are limited to 256 MiB.
+
 ## Current limits
 
+- Encrypted objects larger than 256 MiB are refused with `EFBIG`.
+- `io_threads` must be 1.
 - NFSv3 only; no NLM locking (mount with `nolocks`).
+- Encrypted files are rewritten whole. A bridge buffers UNSTABLE writes per
+  file and publishes on COMMIT (or after a second idle) under a per-file lock
+  xattr: compare with the header the buffer was decrypted from, reload and
+  reapply this client's ranges if another bridge published, then stage and
+  publish, all in one lock hold. The lock is renewed while the rewrite runs and
+  checked right before the header is replaced. A lock whose token does not
+  change for 20 seconds is treated as left by a dead bridge and broken. While
+  another bridge holds the lock, requests wait up to 3 seconds and then return
+  NFS3ERR_JUKEBOX, so the client retries. Exclusive lock creation needs a
+  server with the XATTR_CREATE fix in the trove list write path.
+- File handles carry a 128-bit HMAC-SHA256 tag from a per-install key
+  (`handle_key`, default `~/Library/Application Support/OrangeFS/ofs-mac-nfs-handle.key`,
+  created mode 0600 on first start). Keep the file: a new key makes existing
+  handles stale. fileids are derived from the export and object, so they stay
+  the same across restarts.
+- Remaining gap: there is no age-based sweep of orphaned `.ofs-enc-stg-*`
+  stage objects.
+
+## Loopback caller check
+
+The listener accepts a connection only when the operating system reports
+that the client end of that loopback TCP connection is owned by root or by
+`allow_uid`. `allow_uid` defaults to the uid that runs the daemon, which for
+the installed LaunchAgent is the user who installed it. Root is allowed
+because the macOS NFS client runs in the kernel, so connections made by
+`mount_nfs` are owned by root.
+
+On each RPC call that carries AUTH_SYS credentials, the credential uid must
+also be root or `allow_uid`. A request from another local account through the
+kernel NFS client is answered with an RPC authentication error. AUTH_NULL
+calls are not checked this way, because clients use AUTH_NULL for some
+protocol calls; those calls are covered only by the connection check.
+
+On Linux the owner is read from `/proc/net/tcp` and `/proc/net/tcp6`.
+If the owner cannot be determined, the connection is refused.
+
+On macOS an unprivileged daemon cannot use `sysctl
+net.inet.tcp.pcblist_n` or `netstat` to see another process's sockets:
+`pcblist_n` returns only header records, and `netstat -anv` prints nothing
+when it is started by this daemon. `lsof` does list established TCP sockets
+owned by the same user, including sockets of that user's other processes.
+The daemon matches the client socket by the peer port and its own local
+port and reads the owner from the `lsof` user column.
+
+The macOS NFS client runs in the kernel. Its loopback socket is owned by
+`kernel_task` and is not listed by `lsof`. If `lsof` runs successfully and
+does not show the client socket, the connection is treated as the kernel
+NFS client, which is treated as root. AUTH_SYS is then checked: the
+credential uid must be root or `allow_uid`. `mount_nfs` is started by the
+logged-in user with `noresvport`, and the kernel connection was observed
+with an unprivileged source port, so a reserved source port is not used
+as the test.
+
+Limits:
+
+- The check trusts the kernel's socket ownership and the AUTH_SYS uid that
+  the kernel NFS client sends. It is not a cryptographic authentication.
+- Root can act as any user, and a process running as root can open its own
+  connection. Root is already able to read the user's files.
+- Another local user who can run code as root, or who can change
+  `allow_uid` in the user's config, is outside this check.
+- `caller_check = no` turns the check off. Use that only for testing.
+- If the daemon is started as root and `allow_uid` is not set, only root is
+  allowed.
+- On macOS, `lsof` run by the daemon lists that user's sockets and does not
+  list root sockets or the kernel NFS socket. Sockets of other local users
+  were not visible either in the checks that could be run without root.
+  A connection whose client socket `lsof` does not show is therefore
+  treated as the kernel client. If another local user can open a userspace
+  connection that `lsof` also does not show, that connection is accepted at
+  the connection check, and AUTH_SYS can be forged by a userspace client.
+  The AUTH_SYS check still rejects a credential uid other than root or
+  `allow_uid`, but it cannot tell a forged credential from a real one.
+- AUTH_NULL calls are not checked by credential uid, because clients use
+  AUTH_NULL for some protocol calls. They are covered only by the
+  connection check.
+
+Test: `python3 macos-client/test/caller-check.py <ofs-mac-nfs>`.
 - LOOKUP `..` inside an OrangeFS export relies on parents learned while
   walking the tree; an unknown parent resolves to the directory itself.

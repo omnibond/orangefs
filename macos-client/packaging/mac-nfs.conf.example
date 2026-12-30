@@ -10,11 +10,19 @@ mount_base = __HOME__/OrangeFS
 
 # OrangeFS credential identity for this user (never uid/gid 0).
 # uid = 1000
+# Local uid allowed to use the loopback listener, besides root.
+# Default: the uid running the daemon.
+# allow_uid = 501
+# caller_check = yes
 # gid = 1000
 # client_key = __HOME__/Library/Application Support/OrangeFS/client-key.pem
 # issuer_host = mac-client
 cred_ttl = 3600
-io_threads = 8
+# Security mode of the installed client: none, key, or pki.
+# security = key
+# One libpvfs2 caller at a time. Concurrent sysint calls abort the
+# Darwin server and can crash the client completion queue.
+io_threads = 1
 
 # Each export is mounted at <mount_base>/<name>.
 [export fs1]

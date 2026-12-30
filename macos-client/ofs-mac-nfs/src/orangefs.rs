@@ -69,11 +69,19 @@ impl CredSource {
         })
     }
 
+    fn current_expired(&self) -> bool {
+        self.cur.read().unwrap().timeout() <= now()
+    }
+
     /// Current credential, re-signed when less than 60 s of lifetime remain.
     pub fn get(&self) -> Result<Arc<Cred>, FsError> {
         {
             let c = self.cur.read().unwrap();
             if !self.refresh || c.timeout() > now() + 60 {
+                if c.timeout() <= now() {
+                    tracing::error!("expired credential");
+                    return Err(FsError::Access);
+                }
                 return Ok(c.clone());
             }
         }
@@ -92,6 +100,10 @@ impl CredSource {
         })?;
         let fresh = Arc::new(fresh);
         *self.cur.write().unwrap() = fresh.clone();
+        if fresh.timeout() <= now() {
+            tracing::error!("expired credential");
+            return Err(FsError::Access);
+        }
         Ok(fresh)
     }
 }
@@ -156,6 +168,13 @@ impl OrangeFsBackend {
                         Err(_) => ffi::resolve(s).map_err(|e| format!("cannot resolve '{s}' (errno {})", e.0))?,
                     },
                 };
+                // cred_ttl = 0 issues an already-expired credential for
+                // negative tests. Keep listening so NFS operations can
+                // report the denial; do not abort before LISTENING.
+                if creds2.current_expired() {
+                    let _ = creds2.get();
+                    return Ok((fs, 0));
+                }
                 let c = creds2.get().map_err(|e| format!("credential: {e:?}"))?;
                 let root = ffi::lookup_root(&c, fs).map_err(|e| format!("root lookup failed (errno {})", e.0))?;
                 Ok((fs, root))
@@ -199,6 +218,24 @@ impl FsBackend for OrangeFsBackend {
         format!("orangefs:{} (fs_id {})", self.label, self.fs)
     }
 
+    fn fs_id(&self) -> i32 {
+        self.fs
+    }
+
+    fn note_parent(&self, obj: ObjId, parent: ObjId) {
+        if parent != obj {
+            self.parents.lock().unwrap().entry(obj).or_insert(parent);
+        }
+    }
+
+    fn write_generation(&self) -> u64 {
+        ffi::write_generation()
+    }
+
+    fn parent_of(&self, obj: ObjId) -> ObjId {
+        self.parents.lock().unwrap().get(&obj).copied().unwrap_or(0)
+    }
+
     async fn root(&self) -> FsResult<ObjId> {
         Ok(self.root)
     }
@@ -237,7 +274,8 @@ impl FsBackend for OrangeFsBackend {
         let fs = self.fs;
         if let Some(size) = set.size {
             let c2 = c.clone();
-            self.pool.run(move || ffi::truncate(&c2, fs, id, size)).await.map_err(map_err)?;
+            let parent = self.parent_of(id);
+            self.pool.run(move || ffi::truncate(&c2, fs, id, parent, size)).await.map_err(map_err)?;
         }
         let m = ffi::masks();
         let mut mask = 0u32;
@@ -284,6 +322,7 @@ impl FsBackend for OrangeFsBackend {
         }
         let c = self.creds.get()?;
         let fs = self.fs;
+        let parent = self.parent_of(id);
         let count = count as usize;
         self.pool
             .run(move || -> FsResult<(Vec<u8>, bool)> {
@@ -291,7 +330,7 @@ impl FsBackend for OrangeFsBackend {
                 let mut got = 0usize;
                 while got < count {
                     let end = (got + CHUNK).min(count);
-                    let n = ffi::io(&c, fs, id, false, offset + got as u64, &mut out[got..end]).map_err(map_err)? as usize;
+                    let n = ffi::io(&c, fs, id, parent, false, offset + got as u64, &mut out[got..end]).map_err(map_err)? as usize;
                     if n == 0 {
                         break;
                     }
@@ -307,6 +346,7 @@ impl FsBackend for OrangeFsBackend {
     async fn write(&self, id: ObjId, offset: u64, data: &[u8]) -> FsResult<Attr> {
         let c = self.creds.get()?;
         let fs = self.fs;
+        let parent = self.parent_of(id);
         let data = data.to_vec();
         self.pool
             .run(move || -> FsResult<()> {
@@ -314,7 +354,7 @@ impl FsBackend for OrangeFsBackend {
                 while done < data.len() {
                     let end = (done + CHUNK).min(data.len());
                     let mut chunk = data[done..end].to_vec();
-                    let n = ffi::io(&c, fs, id, true, offset + done as u64, &mut chunk).map_err(map_err)? as usize;
+                    let n = ffi::io(&c, fs, id, parent, true, offset + done as u64, &mut chunk).map_err(map_err)? as usize;
                     if n == 0 {
                         return Err(FsError::Io);
                     }
@@ -324,6 +364,12 @@ impl FsBackend for OrangeFsBackend {
             })
             .await?;
         self.getattr(id).await
+    }
+
+    async fn commit(&self, id: ObjId) -> FsResult<()> {
+        let c = self.creds.get()?;
+        let fs = self.fs;
+        self.pool.run(move || ffi::commit(&c, fs, id)).await.map_err(map_err)
     }
 
     async fn create(&self, dir: ObjId, name: &str, set: &SetAttr, exclusive: bool) -> FsResult<(ObjId, Attr)> {
@@ -336,7 +382,8 @@ impl FsBackend for OrangeFsBackend {
                 if set.size == Some(0) {
                     let c = self.creds.get()?;
                     let fs = self.fs;
-                    self.pool.run(move || ffi::truncate(&c, fs, h, 0)).await.map_err(map_err)?;
+                    let parent = self.parent_of(h);
+                    self.pool.run(move || ffi::truncate(&c, fs, h, parent, 0)).await.map_err(map_err)?;
                 }
                 return Ok((h, self.getattr(h).await?));
             }

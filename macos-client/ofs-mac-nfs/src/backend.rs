@@ -80,6 +80,8 @@ pub enum FsError {
     NameTooLong,
     Stale,
     NotSupp,
+    /// Try again later (NFS3ERR_JUKEBOX): another bridge holds the file.
+    Jukebox,
 }
 
 pub type FsResult<T> = Result<T, FsError>;
@@ -103,6 +105,7 @@ impl FsError {
             libc::ESTALE => FsError::Stale,
             libc::ENOTSUP => FsError::NotSupp,
             libc::ELOOP => FsError::Access,
+            libc::EBUSY | libc::EAGAIN => FsError::Jukebox,
             _ => FsError::Io,
         }
     }
@@ -132,6 +135,26 @@ pub trait FsBackend: Send + Sync {
     /// Human-readable description for logs.
     fn describe(&self) -> String;
 
+    /// OrangeFS file-system id, or 0 for a local export.
+    fn fs_id(&self) -> i32 {
+        0
+    }
+
+    /// Record the parent carried by an NFS file handle. Used only when no
+    /// parent is known from LOOKUP, READDIR, CREATE or RENAME: clients keep
+    /// old handles after a rename, so the handle's parent can be stale.
+    fn note_parent(&self, _obj: ObjId, _parent: ObjId) {}
+
+    /// Changes when buffered UNSTABLE writes were discarded; mixed into the
+    /// NFS write verifier so clients resend.
+    fn write_generation(&self) -> u64 {
+        0
+    }
+
+    fn parent_of(&self, _obj: ObjId) -> ObjId {
+        0
+    }
+
     /// Backend id of the root directory.
     async fn root(&self) -> FsResult<ObjId>;
 
@@ -147,6 +170,11 @@ pub trait FsBackend: Send + Sync {
     async fn read(&self, id: ObjId, offset: u64, count: u32) -> FsResult<(Vec<u8>, bool)>;
 
     async fn write(&self, id: ObjId, offset: u64, data: &[u8]) -> FsResult<Attr>;
+
+    /// Flush buffered writes for this object. Default is a no-op.
+    async fn commit(&self, _id: ObjId) -> FsResult<()> {
+        Ok(())
+    }
 
     /// Create a regular file. "exclusive": fail with Exist if present.
     async fn create(
