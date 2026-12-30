@@ -43,6 +43,7 @@
 #include "winfsp-util.h"
 #include "winfsp-fileinfo.h"
 #include "winfsp-interface.h"
+#include "winfsp-enc.h"
 
 extern PORANGEFS_OPTIONS goptions;
 
@@ -99,6 +100,10 @@ typedef struct {
     PVFS_credential credential;
     int is_dir;
     PVOID dir_buffer;
+    struct ofs_enc_file enc;
+    unsigned char *ra_buf;
+    uint64_t ra_off;
+    uint32_t ra_len;
 } ofs_file_t;
 
 static ofs_mount_table_t g_mounts;    /* process-wide table of mounts */
@@ -136,6 +141,11 @@ static int cred_can_write(const PVFS_sys_attr *attr, PVFS_credential *cred)
 {
     if (cred->userid == 0)
         return 1;
+    /* certificate credentials carry PVFS_UID_MAX until the server maps
+       the certificate; POSIX write checks happen on the server */
+    if (cred->userid == PVFS_UID_MAX ||
+        (cred->certificate.buf != NULL && cred->certificate.buf_size > 0))
+        return 1;
     if (attr->owner == cred->userid)
         return (attr->perms & PVFS_U_WRITE) != 0;
     if (credential_in_group(cred, attr->group))
@@ -165,18 +175,34 @@ static void attr_to_file_info(orangefs_mount_t *m, const PVFS_sys_attr *attr,
     ofs_to_fsp_file_info(info, &fi);
 }
 
-/* re-sign a mapped credential with the mount's own key, if configured */
+/* re-sign a mapped credential with the mount's key and algorithm */
 static int apply_mount_key(orangefs_mount_t *m, PVFS_credential *cred)
 {
     PVFS_credential signed_cred;
-    int ret;
+    const char *key_file = NULL;
+    int mode, ret;
 
-    if (m->cfg.key_file[0] == '\0')
+    mode = m->cfg.security_mode;
+    if (mode == OFS_MOUNT_SECURITY_INHERIT)
+        mode = goptions->security_mode;
+
+    if (m->cfg.key_file[0] != '\0')
+        key_file = m->cfg.key_file;
+    else if (mode == SECURITY_MODE_KEY && goptions->key_file[0] != '\0')
+        key_file = goptions->key_file;
+
+    if (key_file == NULL && m->cfg.signing_alg[0] == '\0')
         return 0;
+    if (mode == SECURITY_MODE_DEFAULT && m->cfg.key_file[0] == '\0')
+        return 0;
+
+    if (m->cfg.signing_alg[0] != '\0')
+        cred_set_signing_alg(m->cfg.signing_alg);
 
     memset(&signed_cred, 0, sizeof(signed_cred));
     ret = init_credential(cred->userid, cred->group_array, cred->num_groups,
-                          m->cfg.key_file, NULL, &signed_cred);
+                          key_file, NULL, &signed_cred);
+    cred_set_signing_alg(NULL);
     if (ret != 0)
         return ret;
 
@@ -281,6 +307,8 @@ static void free_file_context(ofs_file_t *f)
     if (f == NULL)
         return;
     FspFileSystemDeleteDirectoryBuffer(&f->dir_buffer);
+    free(f->ra_buf);
+    ofs_enc_close(&f->enc);
     cleanup_credential(&f->credential);
     free(f);
 }
@@ -301,6 +329,33 @@ static NTSTATUS refresh_context(ofs_file_t *f, FSP_FSCTL_FILE_INFO *info)
 
     f->ref = resp.ref;
     f->is_dir = (attr.objtype & PVFS_TYPE_DIRECTORY) != 0;
+    if (!f->is_dir)
+    {
+        int eret = ofs_enc_detect(f->mount->fs_id, f->fs_path, &f->credential,
+                                  f->ref, &f->enc);
+        if (eret != 0)
+        {
+            PVFS_util_release_sys_attr(&attr);
+            return pvfs_status(eret);
+        }
+        /* Recovery may have renamed a staged object onto this path. */
+        ret = sys_lookup_follow_links(f->mount->fs_id, f->fs_path,
+                                      &f->credential, &resp, &attr);
+        if (ret != 0)
+            return pvfs_status(ret);
+        f->ref = resp.ref;
+        if (f->enc.encrypted)
+        {
+            eret = ofs_enc_detect(f->mount->fs_id, f->fs_path, &f->credential,
+                                  f->ref, &f->enc);
+            if (eret != 0)
+            {
+                PVFS_util_release_sys_attr(&attr);
+                return pvfs_status(eret);
+            }
+            attr.size = (PVFS_size) ofs_enc_live_size(&f->enc);
+        }
+    }
     if (info != NULL)
         attr_to_file_info(f->mount, &attr, resp.ref.handle,
                           ofs_fs_basename(f->fs_path), &f->credential, info);
@@ -313,11 +368,26 @@ static NTSTATUS context_info(ofs_file_t *f, FSP_FSCTL_FILE_INFO *info)
     PVFS_sysresp_getattr resp;
     int ret;
 
+    if (f->enc.encrypted && f->enc.handle != NULL)
+        f->ref = ofs_enc_live_ref(&f->enc);
     memset(&resp, 0, sizeof(resp));
     ret = PVFS_sys_getattr(f->ref, PVFS_ATTR_SYS_ALL_NOHINT, &f->credential,
                            &resp, NULL);
+    if (ret != 0 && f->enc.encrypted && f->enc.handle != NULL)
+    {
+        /* The published handle may have been replaced.  Reload through the store. */
+        if (f->enc.handle != NULL &&
+            ofs_enc_store_refresh(f->enc.handle, &f->credential) == 0)
+        {
+            f->ref = ofs_enc_live_ref(&f->enc);
+            ret = PVFS_sys_getattr(f->ref, PVFS_ATTR_SYS_ALL_NOHINT,
+                                   &f->credential, &resp, NULL);
+        }
+    }
     if (ret != 0)
         return pvfs_status(ret);
+    if (f->enc.encrypted)
+        resp.attr.size = (PVFS_size) ofs_enc_live_size(&f->enc);
     attr_to_file_info(f->mount, &resp.attr, f->ref.handle,
                       ofs_fs_basename(f->fs_path), &f->credential, info);
     PVFS_util_release_sys_attr(&resp.attr);
@@ -338,6 +408,8 @@ static NTSTATUS ofs_GetVolumeInfo(FSP_FILE_SYSTEM *FileSystem,
 
     memset(&cred, 0, sizeof(cred));
     ret = get_system_credential(&cred);
+    if (ret == 0)
+        ret = apply_mount_key(m, &cred);
     if (ret == 0)
         ret = fs_get_diskfreespace_on(m->fs_id, &cred, &free_bytes,
                                       &total_bytes);
@@ -398,6 +470,8 @@ static NTSTATUS ofs_GetSecurityByName(FSP_FILE_SYSTEM *FileSystem,
     memset(&cred, 0, sizeof(cred));
     memset(&attr, 0, sizeof(attr));
     ret = get_system_credential(&cred);
+    if (ret == 0)
+        ret = apply_mount_key(m, &cred);
     if (ret == 0)
         ret = sys_lookup_follow_links(m->fs_id, fs_path, &cred, &resp, &attr);
     if (ret != 0)
@@ -469,6 +543,18 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
         return status;
     }
 
+    /* Reject a malformed parent policy before the object exists. */
+    if ((CreateOptions & FILE_DIRECTORY_FILE) == 0)
+    {
+        int eret = ofs_enc_prepare_create(m->fs_id, fs_path, &f->credential,
+                                          &f->enc);
+        if (eret != 0)
+        {
+            free_file_context(f);
+            return pvfs_status(eret);
+        }
+    }
+
     if (CreateOptions & FILE_DIRECTORY_FILE)
         ret = fs_mkdir_on(m->fs_id, fs_path, &f->credential, &handle,
                           goptions->new_dir_perms);
@@ -481,12 +567,53 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
         return pvfs_status(ret);
     }
 
+    /* Persist the header before any other opener can see the new object.
+       refresh_context used to clear the prepared encryption state because
+       the new object had no header yet. */
+    if ((CreateOptions & FILE_DIRECTORY_FILE) == 0 && f->enc.encrypted)
+    {
+        PVFS_object_ref created;
+        int eret;
+
+        created.fs_id = m->fs_id;
+        created.handle = handle;
+        eret = ofs_enc_seal_created(m->fs_id, fs_path, created, &f->credential,
+                                    &f->enc);
+        if (eret != 0)
+        {
+            fs_remove_on(m->fs_id, fs_path, &f->credential);
+            free_file_context(f);
+            return pvfs_status(eret);
+        }
+    }
+
     status = refresh_context(f, FileInfo);
     if (!NT_SUCCESS(status))
     {
+        if ((CreateOptions & FILE_DIRECTORY_FILE) == 0)
+            fs_remove_on(m->fs_id, fs_path, &f->credential);
         free_file_context(f);
         return status;
     }
+    if ((CreateOptions & FILE_DIRECTORY_FILE) == 0 &&
+        ofs_enc_plaintext_blocked(m->fs_id, fs_path, &f->credential))
+    {
+        fs_remove_on(m->fs_id, fs_path, &f->credential);
+        free_file_context(f);
+        return STATUS_ACCESS_DENIED;
+    }
+
+    if (CreateOptions & FILE_DIRECTORY_FILE)
+    {
+        int eret = ofs_enc_inherit_dir(m->fs_id, fs_path, &f->credential);
+        if (eret != 0)
+        {
+            free_file_context(f);
+            return pvfs_status(eret);
+        }
+    }
+    else if (f->enc.encrypted && FileInfo != NULL)
+        FileInfo->FileSize = 0;
 
     *PFileContext = f;
     return STATUS_SUCCESS;
@@ -546,7 +673,14 @@ static NTSTATUS ofs_Overwrite(FSP_FILE_SYSTEM *FileSystem,
     if (f->mount->cfg.read_only)
         return STATUS_MEDIA_WRITE_PROTECTED;
 
-    ret = fs_truncate_on(f->mount->fs_id, f->fs_path, 0, &f->credential);
+    if (!f->enc.encrypted &&
+        ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path, &f->credential))
+        return STATUS_ACCESS_DENIED;
+    if (f->enc.encrypted)
+        ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, &f->ref,
+                               &f->credential, &f->enc, 0);
+    else
+        ret = fs_truncate_on(f->mount->fs_id, f->fs_path, 0, &f->credential);
     if (ret != 0)
         return pvfs_status(ret);
 
@@ -570,6 +704,20 @@ static VOID ofs_Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         ret = fs_remove_on(f->mount->fs_id, f->fs_path, &f->credential);
         if (ret != 0)
             client_debug("winfsp: delete %s failed (%d)\n", f->fs_path, ret);
+        else
+            ofs_enc_invalidate(f->mount->fs_id, f->fs_path);
+    }
+    else if (f->enc.encrypted && ofs_enc_live_dirty(&f->enc))
+    {
+        ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, &f->ref,
+                            &f->credential, &f->enc);
+        if (ret != 0)
+        {
+            client_debug("winfsp: encrypted flush %s failed (%d)\n",
+                         f->fs_path, ret);
+            fprintf(stderr, "winfsp: encrypted flush %s failed (%d); dirty data kept\n",
+                    f->fs_path, ret);
+        }
     }
     /* timestamps are maintained by the OrangeFS servers on write */
 }
@@ -596,6 +744,57 @@ static NTSTATUS ofs_Read(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     if (Length == 0)
         return STATUS_SUCCESS;
 
+    if (f->enc.encrypted)
+    {
+        uint32_t got = 0;
+        ret = ofs_enc_prefetch(f->ref, &f->credential, &f->enc);
+        if (ret != 0)
+            return pvfs_status(ret);
+        ret = ofs_enc_read(f->ref, &f->credential, &f->enc, Buffer, Offset,
+                           Length, &got);
+        if (ret != 0)
+            return pvfs_status(ret);
+        if (got == 0)
+            return STATUS_END_OF_FILE;
+        *PBytesTransferred = got;
+        return STATUS_SUCCESS;
+    }
+
+    /* Small reads, including Get-FileHash, are served from a 1 MiB
+       read-ahead window so each request is not a separate server I/O. */
+    if (Length < (1024u * 1024u))
+    {
+        if (f->ra_buf == NULL || Offset < f->ra_off ||
+            Offset + Length > f->ra_off + f->ra_len)
+        {
+            PVFS_size got = 0;
+            uint32_t want = 1024u * 1024u;
+            if (f->ra_buf == NULL)
+            {
+                f->ra_buf = (unsigned char *) malloc(want);
+                if (f->ra_buf == NULL)
+                    return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            ret = fs_io2(PVFS_IO_READ, f->ref, f->ra_buf, want, Offset, &got,
+                         &f->credential);
+            if (ret != 0)
+                return pvfs_status(ret);
+            if (got <= 0)
+                return STATUS_END_OF_FILE;
+            f->ra_off = Offset;
+            f->ra_len = (uint32_t) got;
+        }
+        if (Offset >= f->ra_off + f->ra_len)
+            return STATUS_END_OF_FILE;
+        done = f->ra_len - (uint32_t) (Offset - f->ra_off);
+        if (done > Length)
+            done = Length;
+        memcpy(Buffer, f->ra_buf + (Offset - f->ra_off), (size_t) done);
+        *PBytesTransferred = (ULONG) done;
+        return STATUS_SUCCESS;
+    }
+
+    f->ra_len = 0;
     ret = fs_io2(PVFS_IO_READ, f->ref, Buffer, Length, Offset, &done,
                  &f->credential);
     if (ret != 0)
@@ -646,13 +845,31 @@ static NTSTATUS ofs_Write(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
 
     if (Length > 0)
     {
-        ret = fs_io2(PVFS_IO_WRITE, f->ref, Buffer, Length, Offset, &done,
-                     &f->credential);
-        if (ret != 0)
-            return pvfs_status(ret);
-        /* a short write is an error: never report partial success */
-        if (done != (PVFS_size) Length)
-            return STATUS_DATA_ERROR;
+        if (!f->enc.encrypted &&
+            (f->enc.handle ?
+             ofs_enc_store_handle_blocked(f->enc.handle, &f->credential) :
+             ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path,
+                                       &f->credential)))
+            return STATUS_ACCESS_DENIED;
+        if (f->enc.encrypted)
+        {
+            ret = ofs_enc_write(f->mount->fs_id, f->fs_path, f->ref,
+                                &f->credential, &f->enc, Buffer, Offset,
+                                Length);
+            if (ret != 0)
+                return pvfs_status(ret);
+        }
+        else
+        {
+            f->ra_len = 0;
+            ret = fs_io2(PVFS_IO_WRITE, f->ref, Buffer, Length, Offset, &done,
+                         &f->credential);
+            if (ret != 0)
+                return pvfs_status(ret);
+            /* a short write is an error: never report partial success */
+            if (done != (PVFS_size) Length)
+                return STATUS_DATA_ERROR;
+        }
     }
 
     *PBytesTransferred = Length;
@@ -671,6 +888,16 @@ static NTSTATUS ofs_Flush(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         return STATUS_SUCCESS;     /* volume flush */
     if (f->is_dir)
         return context_info(f, FileInfo);
+
+    if (ofs_enc_live_dirty(&f->enc))
+    {
+        ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, &f->ref,
+                            &f->credential, &f->enc);
+        if (ret != 0)
+            return pvfs_status(ret);
+    }
+    if (f->enc.encrypted)
+        f->ref = ofs_enc_live_ref(&f->enc);
 
     ret = PVFS_sys_flush(f->ref, &f->credential, NULL);
     if (ret != 0)
@@ -755,8 +982,15 @@ static NTSTATUS ofs_SetFileSize(FSP_FILE_SYSTEM *FileSystem,
         }
     }
 
-    ret = fs_truncate_on(f->mount->fs_id, f->fs_path, (PVFS_size) NewSize,
-                         &f->credential);
+    if (!f->enc.encrypted &&
+        ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path, &f->credential))
+        return STATUS_ACCESS_DENIED;
+    if (f->enc.encrypted)
+        ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, &f->ref,
+                               &f->credential, &f->enc, NewSize);
+    else
+        ret = fs_truncate_on(f->mount->fs_id, f->fs_path, (PVFS_size) NewSize,
+                             &f->credential);
     if (ret != 0)
         return pvfs_status(ret);
 
@@ -811,36 +1045,93 @@ static NTSTATUS ofs_Rename(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     if (!NT_SUCCESS(status))
         return status;
 
-    /* existing target */
+    /* existing target: look it up, but do not delete it yet */
     memset(&attr, 0, sizeof(attr));
     ret = fs_getattr_on(m->fs_id, new_path, &f->credential, &attr);
     if (ret == 0)
     {
         int target_is_dir = (attr.objtype & PVFS_TYPE_DIRECTORY) != 0;
+        PVFS_handle old_handle = 0, new_handle = 0;
+        int same_object;
 
         PVFS_util_release_sys_attr(&attr);
-        /* a case-only rename targets the same object */
-        if (_stricmp(old_path, new_path) != 0)
+        if (fs_lookup_on(m->fs_id, old_path, &f->credential, &old_handle) != 0 ||
+            fs_lookup_on(m->fs_id, new_path, &f->credential, &new_handle) != 0)
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        same_object = (old_handle == new_handle);
+        /* Case-only names are the same object only when the handles match. */
+        if (!same_object)
         {
             if (!ReplaceIfExists)
                 return STATUS_OBJECT_NAME_COLLISION;
             if (target_is_dir)
                 return STATUS_ACCESS_DENIED;
-            ret = fs_remove_on(m->fs_id, new_path, &f->credential);
-            if (ret != 0)
-                return pvfs_status(ret);
         }
     }
     else if (ret != -PVFS_ENOENT)
         return pvfs_status(ret);
 
+    /* Rename only when both directories have the same effective policy.
+       A cross-boundary move returns the cross-device error so the file
+       cannot keep a state that contradicts its destination. */
+    {
+        char old_parent[PVFS_PATH_MAX], new_parent[PVFS_PATH_MAX];
+        char old_kek[OFS_ENC_KEK_ID_MAX + 1], new_kek[OFS_ENC_KEK_ID_MAX + 1];
+        const char *slash;
+
+        slash = strrchr(old_path, '/');
+        if (slash == NULL || slash == old_path)
+            strcpy(old_parent, "/");
+        else
+        {
+            memcpy(old_parent, old_path, (size_t) (slash - old_path));
+            old_parent[slash - old_path] = '\0';
+        }
+        slash = strrchr(new_path, '/');
+        if (slash == NULL || slash == new_path)
+            strcpy(new_parent, "/");
+        else
+        {
+            memcpy(new_parent, new_path, (size_t) (slash - new_path));
+            new_parent[slash - new_path] = '\0';
+        }
+        if (f->is_dir)
+            ret = ofs_enc_dir_policy(m->fs_id, old_path, &f->credential,
+                                     old_kek, sizeof(old_kek));
+        else
+            ret = ofs_enc_dir_policy(m->fs_id, old_parent, &f->credential,
+                                     old_kek, sizeof(old_kek));
+        if (ret == 0)
+            ret = ofs_enc_dir_policy(m->fs_id, new_parent, &f->credential,
+                                     new_kek, sizeof(new_kek));
+        if (ret != 0)
+            return pvfs_status(ret);
+        if (strcmp(old_kek, new_kek) != 0)
+            return STATUS_NOT_SAME_DEVICE;
+    }
+
+    if (ofs_enc_live_dirty(&f->enc))
+    {
+        ret = ofs_enc_flush(m->fs_id, f->fs_path, &f->ref, &f->credential,
+                            &f->enc);
+        if (ret != 0)
+            return pvfs_status(ret);
+    }
+
+    /* PVFS_sys_rename replaces an existing file in one step. */
     ret = fs_rename_on(m->fs_id, old_path, new_path, &f->credential);
     if (ret != 0)
         return pvfs_status(ret);
+    if (_stricmp(old_path, new_path) != 0)
+        ofs_enc_invalidate(m->fs_id, new_path);
 
     /* WinFsp serializes rename against other operations on the volume */
     strncpy(f->fs_path, new_path, PVFS_PATH_MAX - 1);
     f->fs_path[PVFS_PATH_MAX - 1] = '\0';
+    if (f->is_dir)
+        ofs_enc_rename_prefix(m->fs_id, old_path, new_path);
+    else
+        ofs_enc_set_path(&f->enc, f->fs_path);
     return STATUS_SUCCESS;
 }
 
@@ -853,6 +1144,8 @@ static NTSTATUS ofs_GetSecurity(FSP_FILE_SYSTEM *FileSystem,
 
     (void) FileContext;
 
+    if (PSecurityDescriptorSize == NULL)
+        return STATUS_INVALID_PARAMETER;
     if (b->sd_size > *PSecurityDescriptorSize)
     {
         *PSecurityDescriptorSize = b->sd_size;
@@ -959,8 +1252,31 @@ static NTSTATUS fill_directory(ofs_file_t *f)
             break;
         for (i = 0; i < count; i++)
         {
+            size_t nlen = strlen(names[i]);
+
+            /* Crash-recovery siblings stay out of directory listings. */
+            if (ofs_enc_hidden_name(names[i]))
+                continue;
+            (void) nlen;
             /* handle is not returned per entry; 0 lets Windows treat the
                IndexNumber as unknown */
+            if ((attrs[i].objtype & PVFS_TYPE_DIRECTORY) == 0)
+            {
+                char child[PVFS_PATH_MAX];
+                uint64_t plain = 0;
+                int eret;
+
+                if (strcmp(f->fs_path, "/") == 0)
+                    _snprintf(child, sizeof(child), "/%s", names[i]);
+                else
+                    _snprintf(child, sizeof(child), "%s/%s", f->fs_path,
+                              names[i]);
+                child[sizeof(child) - 1] = '\0';
+                eret = ofs_enc_plain_size(f->mount->fs_id, child,
+                                          &f->credential, &plain);
+                if (eret == 0)
+                    attrs[i].size = (PVFS_size) plain;
+            }
             if (!add_dir_entry(f, names[i], &attrs[i], 0, &status))
             {
                 ret = -1;
@@ -1063,6 +1379,8 @@ static int resolve_mount(orangefs_mount_t *m, char *err, size_t err_len)
     /* the mount root must exist */
     memset(&cred, 0, sizeof(cred));
     ret = get_system_credential(&cred);
+    if (ret == 0)
+        ret = apply_mount_key(m, &cred);
     if (ret == 0)
         ret = fs_lookup_on(fs_id, m->cfg.root, &cred, &root);
     cleanup_credential(&cred);

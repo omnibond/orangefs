@@ -123,7 +123,7 @@ jobs:
           cd build-msvc
           set R=..
           set CS=%R%\src\client\windows\client-service
-          for %%f in (winfsp-interface fs config service-main cred mount-config mount-table winfsp-util) do (
+          for %%f in (winfsp-interface fs config service-main cred mount-config mount-table winfsp-util winfsp-enc) do (
             cl /nologo /c /W3 /WX /DWIN32 /DORANGEFS_WINFSP /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE ^
                /I"%WINFSP_INC%" /I"%OSSL_INC%" ^
                /I%R%\include\windows ^
@@ -131,10 +131,14 @@ jobs:
                /I%R%\src\io\trove /I%R%\src\common\gossip /I%R%\src\common\id-generator ^
                /I%R%\src\common\windows /I%R%\src\common\quicklist /I%R%\src\common\quickhash ^
                /I%R%\src\io\description /I%R%\src\proto /I%R%\src\io\dev /I%R%\src\io\job ^
-               /I%R%\src\common\security /I%R%\include /I%R% ^
+               /I%R%\src\common\security /I%R%\include /I%R% /I%R%\src\client\enc ^
                /I%CS% ^
                %CS%\%%f.c /Fowinfsp-%%f.obj || exit /b 1
           )
+          cl /nologo /c /W3 /WX /DWIN32 /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE ^
+             /I"%OSSL_INC%" /I%R%\include\windows /I%R%\src\common\misc /I%R%\include /I%R% ^
+             /I%R%\src\common\security /I%R%\src\client\enc ^
+             %R%\src\client\enc\ofs-enc-store.c /Foofs-enc-store.obj || exit /b 1
 
       - name: Link-check WinFsp imports against winfsp-x64.lib
         shell: pwsh
@@ -256,6 +260,35 @@ jobs:
         with:
           name: orangefs-client-winfsp-x64
           path: dist/orangefs-client-winfsp-x64
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build OrangeFS WinFsp MSI
+        shell: pwsh
+        run: |
+          $wix = "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin"
+          if (-not (Test-Path "$wix\candle.exe")) {
+            choco install wixtoolset --version 3.14.1 -y --no-progress
+          }
+          $env:PATH = "$wix;$env:PATH"
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi"
+          Invoke-WebRequest -Uri $url -OutFile "$env:GITHUB_WORKSPACE\dist\winfsp.msi"
+          & "$env:GITHUB_WORKSPACE\installer\build-msi.ps1" `
+            -StageDir "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64" `
+            -OutDir "$env:GITHUB_WORKSPACE\dist" `
+            -WinFspMsi "$env:GITHUB_WORKSPACE\dist\winfsp.msi"
+          if ($LASTEXITCODE -ne 0) { throw "MSI build failed" }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64.msi")) {
+            throw "MSI was not produced"
+          }
+
+      - name: Upload orangefs-client-winfsp-x64.msi
+        uses: actions/upload-artifact@v4
+        with:
+          name: orangefs-client-winfsp-x64-msi
+          path: |
+            dist/orangefs-client-winfsp-x64.msi
+            dist/winfsp.msi
           if-no-files-found: error
           retention-days: 30
 

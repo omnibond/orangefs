@@ -102,6 +102,86 @@ Repeat `mount` to add more mounts, up to 16:
 | `signing-alg=<alg>` | Per-mount signature algorithm (`auto`, `ed25519`, ...) |
 | `read-only=yes\|no` | Mount the volume read-only |
 
+Global security keywords (same meaning as the Linux client):
+
+| Keyword | Meaning |
+|---|---|
+| `security-mode none\|default\|key\|certificate\|cert\|pki` | `none`/`default` leave credentials unsigned. `key` signs every credential in-process with `key-file`. `certificate`/`cert`/`pki` attach the user certificate and sign with that user's key |
+| `key-file <path>` | PEM private key used in key mode (Ed25519, ECDSA P-256/P-384, or RSA-PSS) |
+| `signing-alg <alg>` | `auto`, `ed25519`, `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha256`, `rsa-pss-sha384`, or `legacy-rsa-sha1` |
+| `security-timeout <seconds>` | Credential lifetime. Defaults to the protocol maximum |
+| `user-mode list\|certificate\|server` | How a Windows user is mapped. Certificate security uses `server` unless `certificate` is set |
+| `cert-file` / `cert-dir-prefix <path>` | User certificate path; `%u` is replaced with the Windows user name |
+| `ca-file` / `ca-path <path>` | CA certificate used to validate user certificates |
+| `kek-file <path>` | 32-byte or 64-hex KEK for OFSENC1 objects |
+| `kek-ring <path>` | KEK ring (`<kek_id> <64 hex>` lines) used with directory encryption policies |
+
+The WinFsp backend encrypts and decrypts OFSENC1 objects transparently.
+A file created in a directory that carries `user.ofs.enc.policy` is stored
+as ciphertext with a `user.ofs.enc.hdr` xattr; reads return plaintext.
+Range reads, partial writes, append and truncate rewrite the object with
+the shared `pint-crypto-enc` helpers. Writes update an in-memory copy.
+The object is rewritten once when the handle is flushed or closed, not
+once per write. Each rewrite uses a new data key.
+
+A new file in a policy directory gets `user.ofs.enc.hdr` before the
+create returns. If that header cannot be stored, the client removes the
+object and fails the create. A later write, overwrite, truncate, or size
+change of a headerless plaintext object in a policy directory fails
+closed and does not convert that object. Reads of plaintext that another
+client already stored may continue.
+
+Storage and rewrite live in `src/client/enc/ofs-enc-store.c`, which the
+Linux test suite and the WinFsp client share. A flush stages a new
+object at mode 0600, encrypts it under a fresh data key bound to that
+object's handle, and copies mode, group, and other xattrs before the
+owner is transferred. The sibling lock is taken only for the header
+compare and the publishing `PVFS_sys_rename`. Lock state is the xattr
+`user.ofs.enc.lck`. A waiter treats a lock as abandoned when the same
+record stays unchanged for the lease, 60 seconds by default. The holder
+refreshes that record during a long rewrite, and it drops the lock only
+when the record still names its own id. When the destination exists,
+OrangeFS replaces that directory entry and returns the old handle;
+concurrent lookups of the name do not see `ENOENT`. A crash leaves the
+old complete object or the new complete object. Hidden names are
+`.ofs1l.<hash>` for the lock and `.ofs1t.<hash>.<nonce>` for a staged
+object. Fault injection is compiled only when `OFS_ENC_STORE_FAULTS` is
+defined. The name cache stays enabled; the store invalidates only the
+names it looks up.
+
+`Flush` returns a rewrite failure to the caller. WinFsp `Cleanup` cannot
+return a status, so a failure that happens only on close is logged and
+the stored object stays at the previous complete version. Applications
+that need the error must call `FlushFileBuffers`.
+
+A rewrite keeps the original mode. Ownership is copied when the server
+allows the writer to set it; otherwise the new object stays owned by
+the writer. Other xattrs are copied. The encryption header is replaced.
+
+An encrypted file is held in memory while it is written. The limit is
+256 MiB of plaintext per open file. A larger write fails with an out of
+memory error and leaves the stored object unchanged. Reads of a larger
+file decrypt one range at a time and do not keep the whole file. Prefetch
+for small reads loads at most 64 MiB. File creates and directory creates
+use the immediate parent directory's `user.ofs.enc.policy`, matching
+`pvfs2-enc put` and `pvfs2-enc mkdir`. A new directory copies that parent
+policy xattr. A nested directory with no policy of its own stays
+unencrypted. Without the matching KEK the client fails closed and writes
+nothing.
+
+Moves follow the directory policy, not the file's current encryption
+state. A rename is allowed only when the source and destination
+directories have the same effective policy: both have no
+`user.ofs.enc.policy`, or both name the same KEK id. Any other move,
+including a move between two different KEK ids, is refused with
+`STATUS_NOT_SAME_DEVICE` (Win32 error 17). The source is left unchanged.
+A directory move across a policy boundary is refused the same way and is
+not converted.
+
+The client does not convert a refused move. Some Windows callers treat
+error 17 as a cue to copy and then delete the source. The live check
+records what Explorer, `robocopy /MOV`, and PowerShell `Move-Item` do.
+
 Example:
 
     mount O:
@@ -122,6 +202,32 @@ The configuration is rejected if:
 
 A `-mount` argument on the command line replaces the configured mounts
 with that single mount.
+
+## Installer
+
+`installer\build-setup.ps1` builds `orangefs-client-winfsp-setup.exe`.
+That setup chains the unmodified WinFsp 2.2 runtime MSI
+(`winfsp-2.2.26323.msi`, SHA-256
+`36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19`)
+and then `orangefs-client-winfsp-x64.msi`. The client MSI installs the
+executable, OpenSSL 3 and VC++ runtime DLLs, writes a sample
+`orangefs.cfg`, and registers the `OrangeFS Client` service.
+
+    orangefs-client-winfsp-setup.exe
+    msiexec /x orangefs-client-winfsp-x64.msi
+
+Uninstalling the setup bundle or the client MSI removes the OrangeFS
+client and leaves the WinFsp runtime installed. A full uninstall also
+removes `service.log` and the install folder when that folder is empty.
+User configuration and other files stay in place. Rolling back a failed
+install does not remove them.
+
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
+https://github.com/winfsp/winfsp. WinFsp is GPLv3 with a FLOSS exception
+that permits distributing the unmodified WinFsp installer with software
+under an OSD-compatible license, provided this notice is included.
+OrangeFS is LGPL. A proprietary redistribution of WinFsp needs a
+commercial WinFsp license.
 
 ## Prerequisites
 
@@ -185,7 +291,12 @@ A Linux job runs the same unit tests with gcc under ASan and UBSan.
 * Directory mount points: Dokan needed an existing empty NTFS directory.
   WinFsp creates the mount directory itself, so remove the empty
   directory before starting the service.
-* User mapping (`user-mode list|certificate|ldap|server`), `user` lines,
+* User mapping in the WinFsp backend is `user-mode list|certificate|server`.
+  `user-mode ldap` is not implemented in this backend: the LDAP sources are
+  not linked, and the config parser rejects `ldap`. Client-side LDAP mapping
+  should be added if a deployment needs the Windows client, rather than the
+  server, to look up uid and gid. Server-side LDAP mapping still works with
+  `user-mode server`. `user` lines,
   permissions (`new-file-perms`, `new-dir-perms`) and debug options keep
   their meaning.
 * Behavior changes:

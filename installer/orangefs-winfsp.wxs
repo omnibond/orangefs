@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OrangeFS WinFsp client MSI.
+  Built with WiX 3 (candle/light). Source files are taken from
+  $(var.StageDir). The WinFsp runtime MSI is installed first when the
+  WinFsp DLL is missing.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="B7E4C2A1-6D90-4F3B-9C18-2A5E7D4B8F01"
+           Name="OrangeFS WinFsp Client"
+           Language="1033"
+           Version="$(var.ProductVersion)"
+           Manufacturer="OrangeFS"
+           UpgradeCode="7C3E9A12-4B6F-4D81-9E2A-1F8C6B0D4A77">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Description="OrangeFS WinFsp multi-mount client"
+             Comments="Installs orangefs-client-winfsp and registers the OrangeFS service" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer OrangeFS WinFsp Client is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- WinFsp is a 32-bit installer and records InstallDir under WOW6432Node. -->
+    <Property Id="WINFSPDIR">
+      <RegistrySearch Id="WinFspInstallDir"
+                      Root="HKLM"
+                      Key="SOFTWARE\WinFsp"
+                      Name="InstallDir"
+                      Type="raw"
+                      Win64="no" />
+    </Property>
+
+    <Condition Message="WinFsp 2.x runtime is required. Install the bundled winfsp.msi first.">
+      Installed OR WINFSPDIR
+    </Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="System64Folder" />
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="OrangeFS">
+          <Component Id="ClientExe" Guid="A1B2C3D4-1111-4A01-8B01-000000000001" Win64="yes">
+            <File Id="ClientExeFile"
+                  Source="$(var.StageDir)\orangefs-client-winfsp.exe"
+                  KeyPath="yes" />
+            <ServiceInstall Id="OrangeFSService"
+                            Name="OrangeFS Client"
+                            DisplayName="OrangeFS Client"
+                            Description="OrangeFS WinFsp multi-mount client"
+                            Type="ownProcess"
+                            Start="auto"
+                            ErrorControl="normal"
+                            Account="LocalSystem"
+                            Arguments="-service" />
+            <ServiceControl Id="OrangeFSServiceControl"
+                            Name="OrangeFS Client"
+                            Stop="both"
+                            Remove="uninstall"
+                            Wait="yes" />
+          </Component>
+          <Component Id="OpenSslCrypto" Guid="A1B2C3D4-1111-4A01-8B01-000000000002" Win64="yes">
+            <File Id="LibCrypto"
+                  Source="$(var.StageDir)\libcrypto-3-x64.dll"
+                  KeyPath="yes" />
+          </Component>
+          <Component Id="OpenSslSsl" Guid="A1B2C3D4-1111-4A01-8B01-000000000003" Win64="yes">
+            <File Id="LibSsl"
+                  Source="$(var.StageDir)\libssl-3-x64.dll"
+                  KeyPath="yes" />
+          </Component>
+          <Component Id="VcRuntime" Guid="A1B2C3D4-1111-4A01-8B01-000000000004" Win64="yes">
+            <File Id="VcRuntime140"
+                  Source="$(var.StageDir)\vcruntime140.dll"
+                  KeyPath="yes" />
+            <File Id="VcRuntime140_1"
+                  Source="$(var.StageDir)\vcruntime140_1.dll" />
+          </Component>
+          <Component Id="SampleConfig" Guid="A1B2C3D4-1111-4A01-8B01-000000000005" Win64="yes">
+            <File Id="SampleCfg"
+                  Source="$(var.StageDir)\orangefs.cfg.sample"
+                  KeyPath="yes" />
+            <File Id="LiveCfg"
+                  Source="$(var.StageDir)\orangefs.cfg.sample"
+                  Name="orangefs.cfg" />
+          </Component>
+          <Component Id="Docs" Guid="A1B2C3D4-1111-4A01-8B01-000000000006" Win64="yes">
+            <File Id="ClientDoc"
+                  Source="$(var.StageDir)\windows-winfsp-client.md"
+                  KeyPath="yes" />
+          </Component>
+          <!-- service.log is written by the running service, not installed
+               by the MSI.  Remove it, and the install folder if it is then
+               empty, only on a full uninstall.  The custom action is not
+               scheduled during install, so rollback of a failed install
+               does not delete it.  User config and any other files stay. -->
+          <Component Id="InstallDirCleanup" Guid="A1B2C3D4-1111-4A01-8B01-000000000008" Win64="yes">
+            <RegistryValue Root="HKLM"
+                           Key="Software\OrangeFS\WinFspClient"
+                           Name="cleanup"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="AppMenuDir" Name="OrangeFS">
+          <Component Id="StartMenuShortcut" Guid="A1B2C3D4-1111-4A01-8B01-000000000007" Win64="yes">
+            <Shortcut Id="ConfigShortcut"
+                      Name="OrangeFS sample configuration"
+                      Target="[INSTALLDIR]orangefs.cfg"
+                      WorkingDirectory="INSTALLDIR" />
+            <RemoveFolder Id="RemoveAppMenuDir" On="uninstall" />
+            <RegistryValue Root="HKCU"
+                           Key="Software\OrangeFS\WinFspClient"
+                           Name="installed"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="OrangeFS WinFsp Client" Level="1">
+      <ComponentRef Id="ClientExe" />
+      <ComponentRef Id="OpenSslCrypto" />
+      <ComponentRef Id="OpenSslSsl" />
+      <ComponentRef Id="VcRuntime" />
+      <ComponentRef Id="SampleConfig" />
+      <ComponentRef Id="Docs" />
+      <ComponentRef Id="InstallDirCleanup" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <CustomAction Id="CleanupInstallDir"
+                  Directory="System64Folder"
+                  ExeCommand="cmd.exe /D /C if not &quot;[INSTALLDIR]&quot;==&quot;&quot; (del /F /Q &quot;[INSTALLDIR]service.log&quot; &amp; rd &quot;[INSTALLDIR].&quot;)"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CleanupInstallDir" After="RemoveFiles">
+        <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
+      </Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

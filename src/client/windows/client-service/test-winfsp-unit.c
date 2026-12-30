@@ -48,7 +48,8 @@ static int g_pass, g_fail;
 static const char *g_group = "";
 
 #define CHECK(cond) do { \
-    if (cond) g_pass++; \
+    int cond_ = (cond) ? 1 : 0; \
+    if (cond_) g_pass++; \
     else { g_fail++; fprintf(stderr, "FAIL [%s] %s:%d: %s\n", g_group, \
                              __FILE__, __LINE__, #cond); } \
 } while (0)
@@ -119,7 +120,9 @@ static void test_config_multi(void)
                   "signing-alg=ed25519", err) == 0);
     CHECK(add(&l, "mount \"C:/mnt/ofs org b\" fs=scratch root=/org-b "
                   "read-only=yes", err) == 0);
-    CHECK(l.count == 4);
+    CHECK(add(&l, "mount N: security-mode=none", err) == 0);
+    CHECK(add(&l, "mount Q: security-mode=pki", err) == 0);
+    CHECK(l.count == 6);
     CHECK(ofs_mount_list_validate(&l, err, sizeof(err)) == 0);
 
     m = &l.mounts[1];

@@ -685,11 +685,12 @@ service_main_exit:
         report_startup_error(error_msg, GetLastError());
     }
 
+    /* The cache thread still walks these tables, so stop it first. */
+    cache_thread_stop();
+
     qhash_destroy_and_finalize(user_cache, struct user_entry, hash_link, free);
 
     qhash_destroy_and_finalize(io_cache, struct io_cache_entry, hash_link, free);
-
-    cache_thread_stop();
 
     /* PVFS_ldap_cleanup(); */
 
@@ -780,6 +781,7 @@ DWORD cache_thread_start()
     DWORD err = 0;
 
     /* create and run the user cache thread */
+    user_cache_thread_prepare();
     hcache_thread = CreateThread(NULL,
                                  0,
                                  (LPTHREAD_START_ROUTINE) user_cache_thread,
@@ -801,11 +803,18 @@ DWORD cache_thread_stop()
     DWORD err = 0;
 
     if (hcache_thread != NULL)
-        if (!TerminateThread(hcache_thread, 0))
+    {
+        /* Ask the thread to leave its sleep and join it. TerminateThread
+           can stop the thread inside the heap lock and corrupt later frees. */
+        user_cache_thread_stop();
+        if (WaitForSingleObject(hcache_thread, 15000) != WAIT_OBJECT_0)
         {
             err = GetLastError();
-            report_error("TerminateThread (user cache) failed: ", err);
+            report_error("user cache thread did not stop: ", err);
         }
+        CloseHandle(hcache_thread);
+        hcache_thread = NULL;
+    }
 
     return err;
 }
@@ -856,6 +865,35 @@ DWORD WINAPI main_loop(LPVOID poptions)
     }
 
     /* init file systems */
+#ifdef ORANGEFS_WINFSP
+    {
+        int i, uri_only = options->mounts.count > 0;
+        for (i = 0; i < options->mounts.count; i++)
+        {
+            if (options->mounts.mounts[i].fs_kind != OFS_FS_SPEC_URI)
+                uri_only = 0;
+        }
+        /* URI mounts derive their tab entries from the mount lines.
+           A missing orangefstab/pvfs2tab is not an error in that case. */
+        if (uri_only)
+        {
+            for (i = 0; i < options->mounts.count; i++)
+            {
+                const ofs_mount_config_t *mc = &options->mounts.mounts[i];
+                PVFS_fs_id fs_id = PVFS_FS_ID_NULL;
+                ret = fs_add_uri(mc->server, mc->fs_name, mc->mount_point,
+                                 &fs_id, error_msg, sizeof(error_msg));
+                if (ret != 0)
+                {
+                    report_startup_error(error_msg, 0);
+                    return 1;
+                }
+            }
+            ret = 0;
+            goto fs_ready;
+        }
+    }
+#endif
     if (tabfile)
     {
         service_debug("Using tabfile: %s\n", tabfile);
@@ -876,6 +914,9 @@ DWORD WINAPI main_loop(LPVOID poptions)
         report_error("GetModuleFileName failed: ", GetLastError());
     }
 
+#ifdef ORANGEFS_WINFSP
+fs_ready:
+#endif
     /*** main loop - run dokan client ***/
     if (is_running && ret == 0)
     {
@@ -985,6 +1026,29 @@ static int check_config(void)
                    m->server[0] ? " server=" : "", m->server,
                    m->root[0] ? m->root : "/", m->volume_label,
                    m->security_mode, m->read_only ? " read-only" : "");
+            if (m->fs_kind == OFS_FS_SPEC_URI)
+                printf("derived-tab %s/%s %s\n", m->server, m->fs_name,
+                       m->mount_point);
+            else
+            {
+                char exe_path[MAX_PATH], *slash;
+                FILE *tab;
+                GetModuleFileNameA(NULL, exe_path, MAX_PATH);
+                slash = strrchr(exe_path, '\\');
+                if (slash != NULL)
+                    *slash = '\0';
+                strcat(exe_path, "\\orangefstab");
+                tab = fopen(exe_path, "r");
+                if (tab == NULL)
+                {
+                    fprintf(stderr, "config error: mount %s needs orangefstab "
+                            "or pvfs2tab because the mount line does not name "
+                            "a server\n", m->mount_point);
+                    ret = 1;
+                }
+                else
+                    fclose(tab);
+            }
         }
     }
     printf("config: %s\n", ret == 0 ? "ok" : "invalid");
